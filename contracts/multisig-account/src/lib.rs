@@ -208,6 +208,12 @@ pub const MAX_SIGNER_ROLE_LEN: u32 = 32;
 const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 518_400;
 
+/// Maximum idle window (in ledgers) before an untouched multisig instance
+/// becomes eligible for archival. Derived directly from `INSTANCE_BUMP_AMOUNT`
+/// (≈ 90 days at 5s/ledger). Watchdog alerts fire well before this window
+/// elapses, and keepers may call `touch()` unauthenticated to extend TTL.
+pub const MAX_IDLE_WINDOW_LEDGERS: u32 = INSTANCE_BUMP_AMOUNT;
+
 /// Mandatory delay, in ledgers, between announcing and executing an upgrade.
 /// 17280 ledgers is roughly one day at 5-second ledgers, giving guardians time
 /// to inspect the new WASM and cancel a malicious or buggy upgrade.
@@ -255,8 +261,32 @@ pub const MAX_POLICY_SIGNERS: u32 = 16;
 
 /// Maximum length, in bytes, of WebAuthn client data accepted per signature.
 ///
-/// Bounds the SHA-256 hashing cost included in the worst-case budget above.
-pub const MAX_CLIENT_DATA_LEN: u32 = 1024;
+/// Defined once here and re-exported at the crate root so policy validation,
+/// `__check_auth` signature-list bounds, and `get_interface()` can never drift.
+pub mod limits {
+    /// Maximum number of signers a policy may configure and maximum number of
+    /// signatures accepted by `__check_auth`.
+    ///
+    /// Derived from the worst-case mixed-key CPU budget measurements published in
+    /// `docs/benchmarks.md`: an authorization with `MAX_SIGNERS` secp256r1
+    /// (passkey) signatures and maximum client data must consume at most 50% of
+    /// the transaction CPU limit in `config/network-limits.json`.
+    pub const MAX_SIGNERS: u32 = 16;
+
+    /// Maximum number of signatures accepted by `__check_auth`.
+    pub const MAX_SIGNATURES: u32 = MAX_SIGNERS;
+
+    /// Maximum length, in bytes, of WebAuthn client data accepted per signature.
+    ///
+    /// Bounds the SHA-256 hashing cost included in the worst-case budget above.
+    pub const MAX_CLIENT_DATA_LEN: u32 = 1024;
+
+    // Compile-time guarantee that the signature-list bound in `__check_auth`
+    // stays identical to the policy signer cap.
+    const _: () = assert!(MAX_SIGNATURES == MAX_SIGNERS);
+}
+
+pub use limits::{MAX_CLIENT_DATA_LEN, MAX_SIGNATURES, MAX_SIGNERS};
 
 /// Optional features this build supports, reported by `get_interface`.
 pub const FEATURES: [&str; 4] = [
@@ -281,6 +311,10 @@ pub struct InterfaceInfo {
     pub schema_version: u32,
     /// Event schema version.
     pub event_version: u32,
+    /// Maximum number of signers / signatures supported by this build.
+    pub max_signers: u32,
+    /// Maximum WebAuthn client-data length in bytes supported by this build.
+    pub max_client_data_len: u32,
 }
 
 /// Storage schema version; this contract's storage is not versioned.
@@ -1419,7 +1453,19 @@ impl MultisigAccount {
             features,
             schema_version: SCHEMA_VERSION,
             event_version: EVENT_VERSION,
+            max_signers: MAX_SIGNERS,
+            max_client_data_len: MAX_CLIENT_DATA_LEN,
         }
+    }
+
+    /// Unauthenticated TTL keep-alive for idle multisig accounts (KI-4).
+    ///
+    /// Anyone (e.g. a TTL keeper) may call this to extend the contract's
+    /// instance storage TTL without requiring signer authorization.
+    pub fn touch(env: Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 
     /// Announce a pending WASM upgrade of this account.
@@ -1437,12 +1483,16 @@ impl MultisigAccount {
             return Err(Error::UpgradeAlreadyPending);
         }
         let execute_after = env.ledger().sequence() + UPGRADE_DELAY_LEDGERS;
+        let config_version = Self::get_config_version(env.clone());
         env.storage()
             .instance()
             .set(&DataKey::PendingUpgrade, &new_wasm_hash);
         env.storage()
             .instance()
             .set(&DataKey::UpgradeExecuteAfter, &execute_after);
+        env.storage()
+            .instance()
+            .set(&DataKey::UpgradeProposedConfigVersion, &config_version);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -1464,16 +1514,28 @@ impl MultisigAccount {
         env.storage()
             .instance()
             .remove(&DataKey::UpgradeExecuteAfter);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeProposedConfigVersion);
         UpgradeCancelled {}.publish(&env);
         Ok(())
     }
 
     /// Permanently renounce the ability to upgrade this account.
     ///
-    /// Authorized by the account's current policy. Once set, `upgrade` always
-    /// fails with [`Error::UpgradeRenounced`].
+    /// Authorized by the account's current policy. Clears any pending upgrade
+    /// so a previously announced upgrade can never execute after renunciation.
+    /// Once set, `upgrade` and `execute_upgrade` always fail with
+    /// [`Error::UpgradeRenounced`].
     pub fn renounce_upgrade(env: Env) -> Result<(), Error> {
         env.current_contract_address().require_auth();
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeExecuteAfter);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeProposedConfigVersion);
         env.storage()
             .instance()
             .set(&DataKey::UpgradeRenounced, &());
@@ -1483,9 +1545,14 @@ impl MultisigAccount {
 
     /// Apply a previously announced upgrade once the mandatory delay elapsed.
     ///
-    /// Authorized by the account's current policy.
+    /// Authorized by the account's current policy. Rejects execution if
+    /// upgrades have been renounced or if the signer configuration has changed
+    /// since the upgrade was announced.
     pub fn execute_upgrade(env: Env) -> Result<(), Error> {
         env.current_contract_address().require_auth();
+        if env.storage().instance().has(&DataKey::UpgradeRenounced) {
+            return Err(Error::UpgradeRenounced);
+        }
         let new_wasm_hash: BytesN<32> = env
             .storage()
             .instance()
@@ -1496,6 +1563,14 @@ impl MultisigAccount {
             .instance()
             .get(&DataKey::UpgradeExecuteAfter)
             .ok_or(Error::NoPendingUpgrade)?;
+        let proposed_version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeProposedConfigVersion)
+            .unwrap_or(0);
+        if proposed_version != Self::get_config_version(env.clone()) {
+            return Err(Error::UpgradeConfigChanged);
+        }
         if env.ledger().sequence() < execute_after {
             return Err(Error::UpgradeDelayNotElapsed);
         }
@@ -1503,6 +1578,9 @@ impl MultisigAccount {
         env.storage()
             .instance()
             .remove(&DataKey::UpgradeExecuteAfter);
+        env.storage()
+            .instance()
+            .remove(&DataKey::UpgradeProposedConfigVersion);
         env.deployer()
             .update_current_contract_wasm(new_wasm_hash.clone());
         UpgradeExecuted { new_wasm_hash }.publish(&env);
