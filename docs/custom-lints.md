@@ -13,7 +13,9 @@ Suppress only with a reason, e.g.
 | `storage_in_loop` | Each storage access is metered; loops make cost unbounded. | `for k in keys { s.persistent().get(k) }` | read once outside the loop, or bound and annotate |
 | `unchecked_amount_arithmetic` | `i128`/`u128` amounts must not silently wrap or panic. | `a + b` | `a.checked_add(b)?` |
 | `unlimited_budget` | Tests must run under network-realistic budgets; `reset_unlimited` hides cost regressions that would fail on-chain. | `env.cost_estimate().budget().reset_unlimited()` | use `lafiya_test_utils::budgeted_env()` (see below) |
-| `raw_extend_ttl` | TTL policy must be expressed in seconds and converted in one place; raw ledger-count literals silently shorten retention when `max_entry_ttl` or close time changes. | `e.extend_ttl(&k, 100, 100_000)` | `lafiya_contract_common::ttl::extend_persistent(&e, &k, TtlPolicy::Orders)` |
+| `narrowing_amount_cast` | `as` casts on `i128`/`u128` amounts silently truncate or wrap; a balance can be corrupted without an error. | `amount as u64` | `u64::try_from(amount)?` |
+| `instance_storage_user_key` | `instance()` storage is a single bounded entry; per-user keys grow it without limit and eventually exceed the instance size limit. | `s.instance().set(&DataKey::User(user), &v)` | `s.persistent().set(&DataKey::User(user), &v)` (with TTL) |
+| `storage_write_without_auth` | A state-changing `#[contractimpl]` entrypoint that writes storage without `require_auth` or a role check lets anyone mutate state. | `pub fn set_fee(env: Env, fee: i128) { s.set(...) }` | call `require_auth` (or a role check) before the write |
 
 CI runtime: first run builds the lint crate and installs cargo-dylint (locally: about 1 min to build and test the lint crate, plus the lint pass over the workspace; cold CI time not yet measured); the cache in the `dylint` job removes most of it.
 
@@ -38,47 +40,101 @@ any tracked file not covered by the allowlist, and it also fails if the
 allowlist itself references a path that no longer exists. To add a file, edit
 the allowlist in the same PR and justify it in the description.
 
-## `raw_extend_ttl` lint
+## Soroban anti-pattern semgrep rules
 
-All TTL policy lives in `crates/lafiya-contract-common/src/ttl.rs`. Contracts
-must not call `extend_ttl` (or `extend_ttl_with_limits`) directly, and must not
-define local TTL threshold constants; the lint flags both. The rationale is
-that ledger-count TTLs bake in an assumed ~5s close time, so a change to the
-network's `max_entry_ttl` or close time silently shortens real-world
-retention. `contract-common` expresses policy in seconds and converts with a
-single documented ledger-time constant, clamping against the network's
-`max_entry_ttl` at runtime.
+Alongside the Dylint lints, `.semgrep/` holds Semgrep rules for Soroban
+anti-patterns that are easier to express syntactically than in a Dylint pass.
+They run in CI in the `semgrep` job over the whole workspace (contracts,
+libraries and tests) and fail the build on any unallowlisted hit. Run them
+locally with:
 
-Bad:
-
-```rust
-// Raw ledger counts, duplicated across contracts, assume a 5s close time.
-const BUMP_AMOUNT: u32 = 100_000;
-env.storage().persistent().extend_ttl(&key, 100, BUMP_AMOUNT);
+```
+semgrep --config .semgrep --error
 ```
 
-Good:
+| Semgrep rule id | Dylint equivalent | Rationale |
+|---|---|---|
+| `soroban-narrowing-amount-cast` | `narrowing_amount_cast` | A narrowing `as` cast on an `i128`/`u128` amount truncates silently; use `try_from` and propagate the error. |
+| `soroban-instance-storage-user-key` | `instance_storage_user_key` | `instance()` storage is a single bounded entry; per-user keys make it grow without bound and eventually exceed the instance size limit. Use `persistent()` (with TTL) or `temporary()`. |
+| `soroban-storage-write-without-auth` | `storage_write_without_auth` | A state-changing `#[contractimpl]` entrypoint that writes storage without a preceding `require_auth` or role check is callable by anyone. |
+
+### `soroban-narrowing-amount-cast`
+
+Flags `as` casts that narrow an `i128`/`u128` amount to a smaller integer type
+(`u64`, `u32`, `i64`, `i32`, ...).
 
 ```rust
-use lafiya_contract_common::ttl::{extend_persistent, TtlPolicy};
+// Bad: silently truncates amounts above u64::MAX
+let amount_u64 = amount as u64;
 
-// Policy is named and expressed in seconds; conversion and clamping happen once.
-extend_persistent(&env, &key, TtlPolicy::Orders);
+// Good: checked conversion, error propagated
+let amount_u64 = u64::try_from(amount).map_err(|_| Error::AmountOverflow)?;
 ```
 
-The only permitted raw `extend_ttl` calls are inside
-`crates/lafiya-contract-common/src/ttl.rs` itself; the lint allowlists that
-file and nothing else. Suppress elsewhere only with a reason, e.g.
-`#[allow(raw_extend_ttl, reason = "migration path, see ADR-0007")]`, and
-`scripts/check_lint_allows.sh` will fail CI if the reason is missing.
+### `soroban-instance-storage-user-key`
 
-CI enforcement: the `dylint` job runs the lint over the whole workspace with
-`--all-targets`, so tests and benches are covered too. The lint is a hard
-failure (not a warning), and the allowlist is checked into `lints/` so adding
-an exception requires a reviewed diff. See `docs/storage-cost.md` for the TTL
-policy table and the ledger-time constant.
+Flags `instance().set(...)` / `instance().remove(...)` where the key is a
+variant carrying user-controlled data (e.g. `DataKey::User(addr)` or a key
+built from an address argument).
+
+```rust
+// Bad: one instance entry per user, unbounded growth
+s.instance().set(&DataKey::User(user), &balance);
+
+// Good: persistent entry with TTL
+s.persistent().set(&DataKey::User(user), &balance);
+s.persistent().extend_ttl(&DataKey::User(user), MIN_TTL, MAX_TTL);
+```
+
+### `soroban-storage-write-without-auth`
+
+Flags a `pub fn` inside `#[contractimpl]` that writes storage (`set`, `remove`,
+`update`, ...) without a preceding `require_auth` call or role check in the
+same function.
+
+```rust
+// Bad: anyone can change the fee
+pub fn set_fee(env: Env, fee: i128) {
+    let mut s = State::new(&env);
+    s.set_fee(fee);
+}
+
+// Good: admin must authorize first
+pub fn set_fee(env: Env, fee: i128) {
+    let admin = State::new(&env).admin();
+    admin.require_auth();
+    let mut s = State::new(&env);
+    s.set_fee(fee);
+}
+```
+
+### Suppressing and allowlisting hits
+
+Suppress a single justified hit inline with a reason; a bare suppression
+without a reason is rejected in review and by
+`scripts/check_lint_allows.sh`:
+
+```rust
+// nosemgrep: soroban-narrowing-amount-cast -- bounded by MAX_AMOUNT check above
+let amount_u64 = amount as u64;
+```
+
+or, for the Dylint equivalents:
+
+```rust
+#[allow(narrowing_amount_cast, reason = "bounded by MAX_AMOUNT check above")]
+```
+
+For hits that are justified across a whole file or directory (e.g. test
+fixtures that deliberately exercise the anti-pattern), add the path to the
+allowlist in `.semgrep/allowlist.txt` (one repo-relative path per line,
+comments with `#`) in the same PR and explain why in the PR description. The
+CI job fails if the allowlist references a path that no longer exists, so
+remove stale entries when files move. Triage new hits by fixing them first;
+only allowlist when the pattern is intentional and the reason is recorded.
 
 ## Budget-constrained `Env` helper
+=======
 
 `lafiya-test-utils` exposes `budgeted_env()`, which builds an `Env` whose CPU
 and memory budgets are taken from `config/network-limits.json` (the same file

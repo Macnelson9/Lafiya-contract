@@ -15,6 +15,7 @@
  * `readCeremony`/`writeCeremony` below).
  */
 import { Buffer } from "buffer";
+export * from "./proposal.js";
 import { Keypair, StrKey, hash, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 
 /**
@@ -58,6 +59,48 @@ export interface CollectedSignature {
   publicKey: string;
   /** Raw 64-byte ed25519 signature over the payload from `buildAuthPayload`. */
   signature: Uint8Array;
+}
+
+/**
+ * Runtime limits advertised by `multisig-account::get_interface()`.
+ * Off-chain tooling should read these from the contract's `InterfaceInfo`
+ * rather than hard-coding `MAX_SIGNERS` or `MAX_CLIENT_DATA_LEN`.
+ */
+export interface MultisigLimits {
+  maxSigners: number;
+  maxClientDataLen: number;
+}
+
+/** Fallback limits matching `contracts/multisig-account` defaults when offline. */
+export const DEFAULT_MULTISIG_LIMITS: Readonly<MultisigLimits> = Object.freeze({
+  maxSigners: 16,
+  maxClientDataLen: 1024,
+});
+
+/**
+ * Extract `MultisigLimits` from a decoded `get_interface()` response (accepting
+ * either snake_case XDR/JSON keys or camelCase binding keys).
+ */
+export function parseInterfaceLimits(
+  info: {
+    max_signers?: number;
+    maxSigners?: number;
+    max_client_data_len?: number;
+    maxClientDataLen?: number;
+  },
+): MultisigLimits {
+  const maxSigners = info.max_signers ?? info.maxSigners ?? DEFAULT_MULTISIG_LIMITS.maxSigners;
+  const maxClientDataLen =
+    info.max_client_data_len ?? info.maxClientDataLen ?? DEFAULT_MULTISIG_LIMITS.maxClientDataLen;
+  if (!Number.isInteger(maxSigners) || maxSigners <= 0) {
+    throw new Error(`invalid max_signers from get_interface(): ${String(maxSigners)}`);
+  }
+  if (!Number.isInteger(maxClientDataLen) || maxClientDataLen <= 0) {
+    throw new Error(
+      `invalid max_client_data_len from get_interface(): ${String(maxClientDataLen)}`,
+    );
+  }
+  return { maxSigners, maxClientDataLen };
 }
 
 /**
