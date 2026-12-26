@@ -1,5 +1,7 @@
 # Runbook: Security Watchdog (`lafiya-watchdog`)
 
+**Last drilled:** never (pending first sandbox drill)
+
 **Incident severity:** **SEV1** for an unexplained privileged event; **SEV3** for
 watchdog blindness (no pages when events are known to be flowing). Roles: IC =
 on-call maintainer, operations lead = on-call operator, communications lead =
@@ -147,7 +149,7 @@ Flow:
 4. The watchdog builds the **unsigned** pause transaction and auth entries and
    attaches them to the alert. It never holds guardian keys.
 5. A guardian reviews the proposal and signs it through the multisig tooling
-   (see [`docs/adr/0012-coordinated-emergency-stop.md`](../adr/0012-coordinated-emergency-stop.md)).
+   (see [`docs/adr/0021-coordinated-emergency-stop.md`](../adr/0021-coordinated-emergency-stop.md)).
    The proposal is only submitted once the required guardian signatures are
    collected.
 
