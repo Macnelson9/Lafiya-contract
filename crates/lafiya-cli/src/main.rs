@@ -178,6 +178,18 @@ enum Commands {
         #[command(subcommand)]
         sub: TxSub,
     },
+    /// Verify that a deployed contract's Wasm matches a reproducible local build
+    VerifyWasm {
+        /// Deployed contract id (C...)
+        #[arg(long)]
+        contract: String,
+        /// Compare against this local Wasm file instead of rebuilding
+        #[arg(long)]
+        wasm: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of text
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1299,6 +1311,28 @@ fn main() -> anyhow::Result<()> {
                 .map(|_| ())
             }
         };
+    }
+
+    if let Commands::VerifyWasm {
+        contract,
+        wasm,
+        json,
+    } = &cli.command
+    {
+        validate_address("contract", contract)
+            .context("invalid --contract (expected a C... contract id)")?;
+        validate_network_name(&cli.network)
+            .map_err(|e| anyhow::anyhow!("invalid --network value: {e}"))?;
+        let resolved = resolve_network(
+            &cli.network,
+            cli.config.as_deref(),
+            |var| std::env::var(var).ok(),
+            &cli.overrides,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+        let network_cfg = resolved.config.clone();
+        network_cfg.validate(&cli.network).map_err(|e| anyhow::anyhow!(e))?;
+        return verify_wasm(contract, wasm.as_deref(), &network_cfg, *json);
     }
 
     if let Commands::Config {
