@@ -20,6 +20,9 @@ use soroban_sdk::{contractclient, contracttype, Address, Env, Vec};
 /// so that signature drift is caught at build time.
 #[contractclient(name = "AttesterRegistryClient")]
 pub trait AttesterRegistry {
+    /// Returns the interface metadata (kind, version, features, schemas).
+    fn get_interface(env: Env) -> InterfaceInfo;
+
     /// Register a new attester with the given metadata.
     fn register_attester(env: Env, attester: Address, metadata: Vec<u8>);
     /// Revoke an attester's registration.
@@ -80,6 +83,9 @@ pub trait IncentivePool {
 /// Client trait for the `health-records` contract.
 #[contractclient(name = "HealthRecordsClient")]
 pub trait HealthRecords {
+    /// Returns the interface metadata (kind, version, features, schemas).
+    fn get_interface(env: Env) -> InterfaceInfo;
+
     /// Grant `grantee` read access to the record owned by `owner`.
     fn grant_access(env: Env, owner: Address, grantee: Address);
     /// Revoke `grantee`'s read access to the record owned by `owner`.
@@ -91,5 +97,6 @@ pub trait HealthRecords {
 pub use AttestationRegistryClient;
 pub use AttesterAttestationStatus;
 pub use AttesterRegistryClient;
+pub use FacilityRegistryClient;
 pub use HealthRecordsClient;
 pub use IncentivePoolClient;
